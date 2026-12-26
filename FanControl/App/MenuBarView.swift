@@ -7,7 +7,7 @@ import SwiftUI
 struct MenuBarView: View {
     @EnvironmentObject private var service: FanService
     @State private var feedbackMessage: String?
-    @State private var targetTemp: Double = 32
+    @State private var targetTemp = Double(FanService.defaultTargetTemp)
     @AppStorage("historyTemperatureEnabled") private var historyTemperatureEnabled = true
     @AppStorage("historyFanEnabled") private var historyFanEnabled = false
     @AppStorage("showTemperatureSection") private var showTemperatureSection = true
@@ -86,7 +86,7 @@ struct MenuBarView: View {
     private var header: some View {
         HStack(alignment: .center) {
             if let snapshot = service.snapshot {
-                Text("\(Int(snapshot.effectiveTemp.rounded()))°C")
+                Text(snapshot.palmRestTemp.map { "\(Int($0.rounded()))°C" } ?? "—")
                     .font(.system(size: 28, weight: .bold))
                     .monospacedDigit()
                 Spacer()
@@ -181,23 +181,25 @@ struct MenuBarView: View {
 
     private var temperatureHistoryChart: some View {
         Chart(service.history) { point in
-            AreaMark(
-                x: .value("时间", point.date),
-                y: .value("温度", point.temperature)
-            )
-            .foregroundStyle(
-                LinearGradient(
-                    colors: [Color.orange.opacity(0.35), Color.orange.opacity(0.02)],
-                    startPoint: .top,
-                    endPoint: .bottom
+            if let temperature = point.temperature {
+                AreaMark(
+                    x: .value("时间", point.date),
+                    y: .value("温度", temperature)
                 )
-            )
-            LineMark(
-                x: .value("时间", point.date),
-                y: .value("温度", point.temperature)
-            )
-            .foregroundStyle(.orange)
-            .lineStyle(StrokeStyle(lineWidth: 1.5))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color.orange.opacity(0.35), Color.orange.opacity(0.02)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                LineMark(
+                    x: .value("时间", point.date),
+                    y: .value("温度", temperature)
+                )
+                .foregroundStyle(.orange)
+                .lineStyle(StrokeStyle(lineWidth: 1.5))
+            }
         }
         .chartXAxis(.hidden)
         .chartYAxis {

@@ -20,6 +20,8 @@ final class FanService: ObservableObject {
 
     /// 全局共享实例：SwiftUI 视图与 AppDelegate 生命周期回调共用。
     static let shared = FanService()
+    static let defaultTargetTemp = 32
+    @MainActor private var pendingDefault = true
 
     // MARK: - 二进制定位
 
@@ -79,7 +81,7 @@ final class FanService: ObservableObject {
     struct HistoryPoint: Identifiable {
         let id = UUID()
         let date: Date
-        let temperature: Double
+        let temperature: Double?
         let rpm: Double
     }
 
@@ -155,7 +157,7 @@ final class FanService: ObservableObject {
             }
             let snap = try SensorSnapshot.parse(data)
             let rpm = snap.fans.map(\.actualRPM).max() ?? 0
-            let point = HistoryPoint(date: Date(), temperature: snap.effectiveTemp, rpm: rpm)
+            let point = HistoryPoint(date: Date(), temperature: snap.palmRestTemp, rpm: rpm)
             await MainActor.run {
                 snapshot = snap
                 history.append(point)
@@ -163,6 +165,11 @@ final class FanService: ObservableObject {
                     history.removeFirst(history.count - Self.historyLimit)
                 }
                 lastError = nil
+                // 每次启动只应用一次。即使服务晚于传感器就绪，也尊重用户已选的模式。
+                if pendingDefault, daemonRunning, snap.palmRestTemp != nil,
+                   let fan = snap.fans.first, fan.maximumRPM > 0 {
+                    applyTargetTemp(Self.defaultTargetTemp)
+                }
             }
         } catch {
             await MainActor.run { lastError = error.localizedDescription }
@@ -229,7 +236,8 @@ final class FanService: ObservableObject {
     /// 切换风扇预设：quiet / full / auto。
     /// 模式切换本身也走串行写队列，成功后才更新状态；同一队列保证它和控温写入
     /// 严格有序，杜绝「旧控温写入手动 RPM 覆盖刚交还的 auto」。
-    func setProfile(_ profile: String) async throws {
+    @MainActor func setProfile(_ profile: String) async throws {
+        pendingDefault = false
         let bin = try resolvedBin()
         let newMode: FanMode
         switch profile {
@@ -247,13 +255,8 @@ final class FanService: ObservableObject {
     /// 交还系统控制。必须用 `fan profile auto`（而非 `fan auto`）：
     /// 实测 `fan auto` 只复位 target 不切回 system mode（profile 停在 manual），
     /// `fan profile auto` 才会正确交还系统控制。
-    func revertToAuto() async throws {
-        let bin = try resolvedBin()
-        try await writeQueue.run {
-            _ = try Self.execProcessSync(path: bin, args: ["fan", "profile", "auto"])
-            self.stopTargetControlLoop()
-            self.writeMode(.auto)
-        }
+    @MainActor func revertToAuto() async throws {
+        try await setProfile("auto")
     }
 
     // MARK: - 安装
@@ -277,7 +280,8 @@ final class FanService: ObservableObject {
     /// 目标转速，经 `smctl fan set`（XPC 免 root、不写 /etc、不重启 daemon）应用。
     /// 因此全程不弹密码框；代价是控温仅在 app 存活期间生效，退出即还原 auto
     /// （见 `shutdown()`）。
-    func applyTargetTemp(_ t: Int) {
+    @MainActor func applyTargetTemp(_ t: Int) {
+        pendingDefault = false
         stopTargetControlLoop()   // 取消旧的闭环（若正在运行），直接起步，不走 revertToAuto
         writeTargetTemp(t)
         writeMode(.target(t))
@@ -303,32 +307,44 @@ final class FanService: ObservableObject {
     private func controlTick(target: Int) async {
         guard !Task.isCancelled, readMode() == .target(target) else { return }
 
-        // snapshot 由主线程写入，读操作 hop 到主线程，避免并发数据竞争。
-        let hot = await MainActor.run { Int(self.snapshot?.effectiveTemp.rounded() ?? 999) }
-        let maxRPM = await MainActor.run { Int(self.snapshot?.fans.first?.maximumRPM ?? 0) }
-        guard maxRPM > 0 else { return }
-
+        let sample = await MainActor.run { self.lastError == nil ? self.snapshot : nil }
+        guard let temp = sample?.palmRestTemp, let fan = sample?.fans.first,
+              fan.maximumRPM > 0 else {
+            // 掌托读数失效时交还系统，避免按旧温度或其他测点继续调速。
+            guard let bin = Self.installedPath else { return }
+            try? await writeQueue.run {
+                guard self.readMode() == .target(target) else { return }
+                _ = try Self.execProcessSync(path: bin, args: ["fan", "profile", "auto"])
+                self.stopTargetControlLoop()
+                self.writeMode(.auto)
+            }
+            return
+        }
+        let hot = Int(temp.rounded())
+        let maxRPM = Int(fan.maximumRPM)
         let last = readLastFanRPM()
         let rpm = Self.targetRPM(hot: hot, target: target, maxRPM: maxRPM, last: last)
         // 步进限制：每周期最多变更 1200 RPM，防止转速陡变/闸蜂。
         let delta = rpm - last
         let bounded = last + max(-1200, min(1200, delta))
         guard bounded != last else { return }          // 转速不变就不写
-        setLastFanRPM(bounded)
 
         do {
             // onlyIfTarget 会在串行队列真正执行前再校验一次模式：
             // 若这期间用户已切到自动/静音/全速或改了目标，本次写入自动放弃。
             try await setFanSpeed(bounded, onlyIfTarget: target)
+            if !Task.isCancelled, readMode() == .target(target) {
+                setLastFanRPM(bounded)
+            }
         } catch {
-            // 写失败静默，等下一周期重试；由 UI 的最近错误反馈可见。
+            // 写失败静默，等下一周期重试。
         }
     }
 
     /// 滞回温度控制器 → 目标转速（RPM）。纯函数，状态经参数传入，便于在任意线程调用。
     ///
-    /// 输入为「掌托体感」温度（`effectiveTemp`，与主展示/控温档位同量纲）。
-    /// - 掌托比目标高 ≥2°C：比例拉升，Δ 越大越逼近 max（Δ=8°C 封顶约 85% span）。
+    /// 输入为「掌托体感」温度（`palmRestTemp`，与主展示/控温档位同量纲）。
+    /// - 掌托比目标高 ≥1°C：比例拉升，Δ 越大越逼近 max（Δ=8°C 封顶约 85% span）。
     /// - 掌托已被压到目标以下：比例回落回基线(1200)，增益 0.33 防骤降。
     /// - 过热硬护栏：掌托 ≥50°C（手感已明显烫手，远超正常 30-40°C 区间）直接压向 max，绝不留砖。
     private static func targetRPM(hot: Int, target: Int, maxRPM: Int, last: Int) -> Int {
@@ -346,7 +362,7 @@ final class FanService: ObservableObject {
             let frac = min(0.85, Double(riseAbove) * 0.85 / 8.0)  // Δ=8°C→0.85 span
             return base + Int(span * frac)
         }
-        // 滞回带（±1°C）内维持当前转速，不动作防抖动。
+        // 滞回带（目标值或低 1°C）内维持当前转速，不动作防抖动。
         return last == 0 ? base : last
     }
 

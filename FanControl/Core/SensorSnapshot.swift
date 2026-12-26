@@ -32,11 +32,6 @@ struct SensorSnapshot: Codable {
     let fans: [FanStatus]
     let power: [PowerReading]?
 
-    /// 所有传感器中的最高温
-    var hottestOverall: Double? {
-        temperatures.map(\.celsius).max()
-    }
-
     // MARK: - 分组温度（按 SMC 组前缀区分物理位置/性质）
 
     /// 某组前缀里温度最高的一项（组不存在返回 nil）。
@@ -62,16 +57,7 @@ struct SensorSnapshot: Codable {
 
     /// 掌托温度（用户实际会碰到的体感）：取左右掌托较高者。
     var palmRestTemp: Double? {
-        (palmRestLeft ?? palmRestRight ?? hottest(inGroup: "Ts"))
-    }
-
-    /// 主温度（菜单栏大字 + 控温闭环输入）：掌托温度。
-    ///
-    /// 用户只关心「手碰到的部位热不热」，主温度与控温统一锚定掌托温度
-    /// （Ts0P/Ts1P —— 苹果专为手腕搁点提供的探点），让「目标温度」就是
-    /// 「摸上去热不热」的体感值，无需脑补换算。真实 CPU 硅片温度见 `cpuDieTemp`。
-    var effectiveTemp: Double {
-        palmRestTemp ?? hottestOverall ?? 0
+        [palmRestLeft, palmRestRight].compactMap { $0 }.filter { $0 > 0 }.max()
     }
 
     var totalPower: Double? {

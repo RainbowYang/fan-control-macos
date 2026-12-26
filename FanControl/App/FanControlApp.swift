@@ -79,7 +79,7 @@ struct FanControlApp: App {
 struct MenuBarIcon: View {
     let snapshot: SensorSnapshot?
 
-    var temp: Double { snapshot?.effectiveTemp ?? 0 }
+    var temp: Double { snapshot?.palmRestTemp ?? 0 }
     var color: Color {
         // 主温度为「掌托体感」温度（待机 30-35°C），色界按手感知觉定。
         switch temp {
